@@ -92,46 +92,83 @@ export async function GET() {
   return NextResponse.json({ configured: true, state });
 }
 
-export async function PUT(request: Request) {
+export async function POST(request: Request) {
   const sql = await getSql();
+  if (!sql) return NextResponse.json({ configured: false }, { status: 503 });
 
-  if (!sql) {
-    return NextResponse.json({ configured: false }, { status: 202 });
+  const body = await request.json().catch(() => null);
+  if (!isValidTransaction(body?.value)) {
+    return NextResponse.json({ error: "Invalid transaction." }, { status: 400 });
   }
 
-  const state = await request.json() as NovoState;
+  const transaction = body.value;
+  await ensureSchema(sql);
+  await sql`
+    insert into novo_cash_flow_transactions (
+      id, transaction_date, merchant, amount, category, account, paid, notes
+    ) values (
+      ${transaction.id}, ${transaction.date}, ${transaction.merchant}, ${transaction.amount},
+      ${transaction.category}, ${transaction.account}, ${transaction.paid}, ${transaction.notes}
+    )
+    on conflict (id) do nothing
+  `;
+  return NextResponse.json({ configured: true });
+}
+
+export async function PATCH(request: Request) {
+  const sql = await getSql();
+  if (!sql) return NextResponse.json({ configured: false }, { status: 503 });
+
+  const body = await request.json().catch(() => null);
+  if (!isValidTransaction(body?.value)) {
+    return NextResponse.json({ error: "Invalid transaction." }, { status: 400 });
+  }
+
+  const transaction = body.value;
+  await ensureSchema(sql);
+  const rows = await sql`
+    update novo_cash_flow_transactions set
+      transaction_date = ${transaction.date}, merchant = ${transaction.merchant},
+      amount = ${transaction.amount}, category = ${transaction.category},
+      account = ${transaction.account}, paid = ${transaction.paid},
+      notes = ${transaction.notes}, updated_at = now()
+    where id = ${transaction.id}
+    returning id
+  `;
+  if (!rows.length) return NextResponse.json({ error: "Transaction not found." }, { status: 404 });
+  return NextResponse.json({ configured: true });
+}
+
+export async function DELETE(request: Request) {
+  const sql = await getSql();
+  if (!sql) return NextResponse.json({ configured: false }, { status: 503 });
+
+  const id = new URL(request.url).searchParams.get("id");
+  if (!id) return NextResponse.json({ error: "Missing transaction ID." }, { status: 400 });
 
   await ensureSchema(sql);
-  await sql`delete from novo_cash_flow_transactions`;
-
-  for (const transaction of state.transactions) {
-    await sql`
-      insert into novo_cash_flow_transactions (
-        id,
-        transaction_date,
-        merchant,
-        amount,
-        category,
-        account,
-        paid,
-        notes,
-        updated_at
-      )
-      values (
-        ${transaction.id},
-        ${transaction.date},
-        ${transaction.merchant},
-        ${transaction.amount},
-        ${transaction.category},
-        ${transaction.account},
-        ${transaction.paid},
-        ${transaction.notes},
-        now()
-      )
-    `;
-  }
-
+  await sql`delete from novo_cash_flow_transactions where id = ${id}`;
   return NextResponse.json({ configured: true });
+}
+
+export async function PUT() {
+  return NextResponse.json(
+    { error: "Full-state replacement is disabled. Save transactions individually." },
+    { status: 405, headers: { Allow: "GET, POST, PATCH, DELETE" } }
+  );
+}
+
+function isValidTransaction(value: unknown): value is NovoTransaction {
+  if (!value || typeof value !== "object") return false;
+  const transaction = value as Partial<NovoTransaction>;
+  return typeof transaction.id === "string" && transaction.id.trim().length > 0
+    && typeof transaction.merchant === "string" && transaction.merchant.trim().length > 0
+    && Number.isFinite(transaction.amount)
+    && /^\d{4}-\d{2}-\d{2}$/.test(transaction.date ?? "")
+    && typeof transaction.category === "string"
+    && typeof transaction.account === "string"
+    && typeof transaction.paid === "boolean"
+    && typeof transaction.notes === "string";
 }
 
 function isoDate(value: unknown) {

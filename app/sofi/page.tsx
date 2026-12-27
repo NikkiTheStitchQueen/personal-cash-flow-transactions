@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 
 type SofiTransaction = {
   id: string;
@@ -45,8 +45,10 @@ export default function SofiTransactionsPage() {
   const [selectedTransactionIds, setSelectedTransactionIds] = useState<string[]>([]);
   const [selectedPaymentNote, setSelectedPaymentNote] = useState("");
   const [transactionError, setTransactionError] = useState("");
+  const [persistenceError, setPersistenceError] = useState("");
   const [hydrated, setHydrated] = useState(false);
   const [persistenceTarget, setPersistenceTarget] = useState<PersistenceTarget>("local");
+  const writeQueue = useRef(Promise.resolve());
 
   useEffect(() => {
     let isCurrent = true;
@@ -91,22 +93,27 @@ export default function SofiTransactionsPage() {
 
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
 
+  }, [hydrated, state]);
+
+  function persistTransaction(method: "POST" | "PATCH" | "DELETE", transaction: SofiTransaction) {
     if (persistenceTarget !== "database") return;
 
-    const timeout = window.setTimeout(async () => {
+    writeQueue.current = writeQueue.current.then(async () => {
       try {
-        await fetch("/api/sofi-state", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(state)
-        });
+        const endpoint = "/api/sofi-state";
+        const response = method === "DELETE"
+          ? await fetch(`${endpoint}?id=${encodeURIComponent(transaction.id)}`, { method })
+          : await fetch(endpoint, {
+              method,
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ value: transaction })
+            });
+        if (!response.ok) throw new Error("Database save failed");
       } catch {
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        setPersistenceError("A transaction change could not be saved to the database. Your changes are stored on this device.");
       }
-    }, 500);
-
-    return () => window.clearTimeout(timeout);
-  }, [hydrated, persistenceTarget, state]);
+    });
+  }
 
   useEffect(() => {
     setSelectedTransactionIds([]);
@@ -179,12 +186,16 @@ export default function SofiTransactionsPage() {
     }));
     event.currentTarget.reset();
     setTransactionError("");
+    persistTransaction("POST", transaction);
     if (!saveAndAddAnother) {
       setIsAddModalOpen(false);
     }
   }
 
   function deleteTransaction(id: string) {
+    const transaction = state.transactions.find((item) => item.id === id);
+    if (!transaction) return;
+    persistTransaction("DELETE", transaction);
     updateState((current) => ({
       ...current,
       transactions: current.transactions.filter((transaction) => transaction.id !== id)
@@ -196,10 +207,14 @@ export default function SofiTransactionsPage() {
   }
 
   function togglePaid(id: string) {
+    const transaction = state.transactions.find((item) => item.id === id);
+    if (!transaction) return;
+    const updatedTransaction = { ...transaction, paid: !transaction.paid };
+    persistTransaction("PATCH", updatedTransaction);
     updateState((current) => ({
       ...current,
       transactions: current.transactions.map((transaction) =>
-        transaction.id === id ? { ...transaction, paid: !transaction.paid } : transaction
+        transaction.id === id ? updatedTransaction : transaction
       )
     }));
     setSelectedTransactionIds((current) => current.filter((selectedId) => selectedId !== id));
@@ -216,6 +231,9 @@ export default function SofiTransactionsPage() {
   function markSelectedPaid() {
     const selectedIds = new Set(selectedTransactionIds);
     const paymentNote = selectedPaymentNote.trim();
+    state.transactions.filter((transaction) => selectedIds.has(transaction.id)).forEach((transaction) => {
+      persistTransaction("PATCH", { ...transaction, paid: true, notes: paymentNote });
+    });
 
     updateState((current) => ({
       ...current,
@@ -243,11 +261,13 @@ export default function SofiTransactionsPage() {
 
   function saveEditing() {
     if (!editingTransaction) return;
+    const updatedTransaction = normalizeTransaction(editingTransaction);
+    persistTransaction("PATCH", updatedTransaction);
 
     updateState((current) => ({
       ...current,
       transactions: current.transactions.map((transaction) =>
-        transaction.id === editingTransaction.id ? normalizeTransaction(editingTransaction) : transaction
+        transaction.id === updatedTransaction.id ? updatedTransaction : transaction
       )
     }));
     cancelEditing();
@@ -376,6 +396,7 @@ export default function SofiTransactionsPage() {
         ))}
       </section>
 
+      {persistenceError && <div className="form-error" role="alert">{persistenceError}</div>}
       <section className="list-section">
         <section className="table-panel">
           <div className="panel-heading">

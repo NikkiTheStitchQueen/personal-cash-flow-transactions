@@ -1,7 +1,7 @@
 "use client";
 
-import { FormEvent, useEffect, useMemo, useState } from "react";
-import { threadStashStartingBalance, threadStashTransactions } from "../novo-thread-stash-2026";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { threadStashStartingBalance } from "../novo-thread-stash-2026";
 
 type NovoTransaction = {
   id: string;
@@ -22,7 +22,6 @@ type PersistenceTarget = "local" | "database";
 type NovoViewFilter = "unpaid" | "all";
 
 const STORAGE_KEY = "personal-cash-flow-novo-transactions-v1";
-const THREAD_STASH_BACKFILL_KEY = "personal-cash-flow-novo-thread-stash-2026-backfill-v1";
 const startingBalance = threadStashStartingBalance;
 const defaultAccount = "Novo";
 const accounts = ["Novo"];
@@ -47,8 +46,10 @@ export default function NovoTransactionsPage() {
   const [selectedTransactionIds, setSelectedTransactionIds] = useState<string[]>([]);
   const [selectedPaymentNote, setSelectedPaymentNote] = useState("");
   const [transactionError, setTransactionError] = useState("");
+  const [persistenceError, setPersistenceError] = useState("");
   const [hydrated, setHydrated] = useState(false);
   const [persistenceTarget, setPersistenceTarget] = useState<PersistenceTarget>("local");
+  const writeQueue = useRef(Promise.resolve());
 
   useEffect(() => {
     let isCurrent = true;
@@ -72,11 +73,6 @@ export default function NovoTransactionsPage() {
         nextPersistenceTarget = "local";
       }
 
-      if (!window.localStorage.getItem(THREAD_STASH_BACKFILL_KEY)) {
-        nextState = mergeThreadStashBackfill(nextState ?? initialState);
-        window.localStorage.setItem(THREAD_STASH_BACKFILL_KEY, "true");
-      }
-
       if (!isCurrent) return;
 
       if (nextState) {
@@ -98,22 +94,27 @@ export default function NovoTransactionsPage() {
 
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
 
+  }, [hydrated, state]);
+
+  function persistTransaction(method: "POST" | "PATCH" | "DELETE", transaction: NovoTransaction) {
     if (persistenceTarget !== "database") return;
 
-    const timeout = window.setTimeout(async () => {
+    writeQueue.current = writeQueue.current.then(async () => {
       try {
-        await fetch("/api/novo-state", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(state)
-        });
+        const endpoint = "/api/novo-state";
+        const response = method === "DELETE"
+          ? await fetch(`${endpoint}?id=${encodeURIComponent(transaction.id)}`, { method })
+          : await fetch(endpoint, {
+              method,
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ value: transaction })
+            });
+        if (!response.ok) throw new Error("Database save failed");
       } catch {
-        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        setPersistenceError("A transaction change could not be saved to the database. Your changes are stored on this device.");
       }
-    }, 500);
-
-    return () => window.clearTimeout(timeout);
-  }, [hydrated, persistenceTarget, state]);
+    });
+  }
 
   useEffect(() => {
     setSelectedTransactionIds([]);
@@ -186,12 +187,16 @@ export default function NovoTransactionsPage() {
     }));
     event.currentTarget.reset();
     setTransactionError("");
+    persistTransaction("POST", transaction);
     if (!saveAndAddAnother) {
       setIsAddModalOpen(false);
     }
   }
 
   function deleteTransaction(id: string) {
+    const transaction = state.transactions.find((item) => item.id === id);
+    if (!transaction) return;
+    persistTransaction("DELETE", transaction);
     updateState((current) => ({
       ...current,
       transactions: current.transactions.filter((transaction) => transaction.id !== id)
@@ -203,10 +208,14 @@ export default function NovoTransactionsPage() {
   }
 
   function togglePaid(id: string) {
+    const transaction = state.transactions.find((item) => item.id === id);
+    if (!transaction) return;
+    const updatedTransaction = { ...transaction, paid: !transaction.paid };
+    persistTransaction("PATCH", updatedTransaction);
     updateState((current) => ({
       ...current,
       transactions: current.transactions.map((transaction) =>
-        transaction.id === id ? { ...transaction, paid: !transaction.paid } : transaction
+        transaction.id === id ? updatedTransaction : transaction
       )
     }));
     setSelectedTransactionIds((current) => current.filter((selectedId) => selectedId !== id));
@@ -223,6 +232,9 @@ export default function NovoTransactionsPage() {
   function markSelectedPaid() {
     const selectedIds = new Set(selectedTransactionIds);
     const paymentNote = selectedPaymentNote.trim();
+    state.transactions.filter((transaction) => selectedIds.has(transaction.id)).forEach((transaction) => {
+      persistTransaction("PATCH", { ...transaction, paid: true, notes: paymentNote });
+    });
 
     updateState((current) => ({
       ...current,
@@ -250,11 +262,13 @@ export default function NovoTransactionsPage() {
 
   function saveEditing() {
     if (!editingTransaction) return;
+    const updatedTransaction = normalizeTransaction(editingTransaction);
+    persistTransaction("PATCH", updatedTransaction);
 
     updateState((current) => ({
       ...current,
       transactions: current.transactions.map((transaction) =>
-        transaction.id === editingTransaction.id ? normalizeTransaction(editingTransaction) : transaction
+        transaction.id === updatedTransaction.id ? updatedTransaction : transaction
       )
     }));
     cancelEditing();
@@ -383,6 +397,7 @@ export default function NovoTransactionsPage() {
         ))}
       </section>
 
+      {persistenceError && <div className="form-error" role="alert">{persistenceError}</div>}
       <section className="list-section">
         <section className="table-panel">
           <div className="panel-heading">
@@ -724,20 +739,6 @@ function loadLocalState() {
   } catch {
     return null;
   }
-}
-
-function mergeThreadStashBackfill(state: NovoState): NovoState {
-  const existingIds = new Set(state.transactions.map((transaction) => transaction.id));
-  const missingTransactions = threadStashTransactions.filter((transaction) => !existingIds.has(transaction.id));
-
-  if (!missingTransactions.length) {
-    return state;
-  }
-
-  return {
-    ...state,
-    transactions: [...missingTransactions, ...state.transactions]
-  };
 }
 
 function sum(transactions: NovoTransaction[]) {
