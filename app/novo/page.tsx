@@ -19,9 +19,10 @@ type NovoState = {
 };
 
 type PersistenceTarget = "local" | "database";
-type NovoViewFilter = "unpaid" | "all";
+type NovoViewFilter = "unpaid" | "month" | "all";
 
 const STORAGE_KEY = "personal-cash-flow-novo-transactions-v1";
+const MONTH_STORAGE_KEY = "personal-cash-flow-novo-active-month";
 const startingBalance = threadStashStartingBalance;
 const defaultAccount = "Novo";
 const accounts = ["Novo"];
@@ -38,6 +39,7 @@ export default function NovoTransactionsPage() {
   const [editingTransaction, setEditingTransaction] = useState<NovoTransaction | null>(null);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [viewFilter, setViewFilter] = useState<NovoViewFilter>("unpaid");
+  const [activeMonth, setActiveMonth] = useState(() => todayIso().slice(0, 7));
   const [showFilters, setShowFilters] = useState(false);
   const [showAccountMenu, setShowAccountMenu] = useState(false);
   const [showMoreMenu, setShowMoreMenu] = useState(false);
@@ -55,6 +57,10 @@ export default function NovoTransactionsPage() {
     let isCurrent = true;
 
     async function loadState() {
+      const savedMonth = window.localStorage.getItem(MONTH_STORAGE_KEY);
+      if (savedMonth && /^\d{4}-(0[1-9]|1[0-2])$/.test(savedMonth)) {
+        setActiveMonth(savedMonth);
+      }
       let nextState = loadLocalState();
       let nextPersistenceTarget: PersistenceTarget = "local";
 
@@ -119,11 +125,14 @@ export default function NovoTransactionsPage() {
   useEffect(() => {
     setSelectedTransactionIds([]);
     setSelectedPaymentNote("");
-  }, [search, viewFilter]);
+  }, [search, activeMonth, viewFilter]);
 
-  const filteredBaseTransactions = viewFilter === "unpaid"
-    ? state.transactions.filter((transaction) => !transaction.paid)
-    : state.transactions;
+  const monthTransactions = state.transactions.filter((transaction) => transaction.date.slice(0, 7) === activeMonth);
+  const filteredBaseTransactions = viewFilter === "month"
+    ? monthTransactions
+    : viewFilter === "unpaid"
+      ? state.transactions.filter((transaction) => !transaction.paid)
+      : state.transactions;
   const visibleTransactions = filteredBaseTransactions
     .filter((transaction) =>
       [transaction.merchant, transaction.category, transaction.account, transaction.notes]
@@ -137,9 +146,11 @@ export default function NovoTransactionsPage() {
   const unpaidCount = unpaidTransactions.length;
   const selectedTransactions = state.transactions.filter((transaction) => selectedTransactionIds.includes(transaction.id));
   const selectedTotal = sum(selectedTransactions);
-  const visibleHeading = viewFilter === "unpaid" ? "Unpaid transactions" : "All transactions";
+  const visibleHeading = viewFilter === "month"
+    ? formatMonth(activeMonth)
+    : viewFilter === "unpaid" ? "Unpaid transactions" : "All transactions";
   const visibleDescription = viewFilter === "unpaid"
-    ? `${visibleTransactions.length} unpaid items shown`
+    ? `${visibleTransactions.length} unpaid items across all months`
     : `${visibleTransactions.length} transactions shown`;
   const categoryTotals = useMemo(() => {
     return categories
@@ -153,6 +164,12 @@ export default function NovoTransactionsPage() {
       })
       .sort((a, b) => Math.abs(b.total) - Math.abs(a.total));
   }, [state.transactions, unpaidTransactions]);
+
+  function changeMonth(month: string) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return;
+    setActiveMonth(month);
+    window.localStorage.setItem(MONTH_STORAGE_KEY, month);
+  }
 
   function updateState(updater: (current: NovoState) => NovoState) {
     setState((current) => updater(current));
@@ -368,9 +385,14 @@ export default function NovoTransactionsPage() {
           <label>
             Show
             <select value={viewFilter} onChange={(event) => setViewFilter(event.target.value as NovoViewFilter)}>
-              <option value="unpaid">Unpaid transactions</option>
+              <option value="unpaid">Unpaid items</option>
+              <option value="month">Selected month</option>
               <option value="all">All transactions</option>
             </select>
+          </label>
+          <label>
+            Month
+            <input type="month" value={activeMonth} onChange={(event) => changeMonth(event.target.value)} />
           </label>
           <label className="search-field">
             Search
@@ -518,7 +540,7 @@ export default function NovoTransactionsPage() {
                   );
                 }) : (
                   <tr>
-                    <td colSpan={9}><div className="empty-state">{viewFilter === "unpaid" ? "No unpaid transactions yet." : "No transactions yet."}</div></td>
+                    <td colSpan={9}><div className="empty-state">{viewFilter === "month" ? "No transactions for this month yet." : viewFilter === "unpaid" ? "No unpaid transactions yet." : "No transactions yet."}</div></td>
                   </tr>
                 )}
               </tbody>
@@ -758,6 +780,14 @@ function compareTransactions(a: NovoTransaction, b: NovoTransaction) {
 function money(value: number) {
   const formatted = Math.abs(value).toLocaleString(undefined, { style: "currency", currency: "USD" });
   return value < 0 ? `-${formatted}` : formatted;
+}
+
+function formatMonth(month: string) {
+  const [year, monthNumber] = month.split("-");
+  return new Date(Number(year), Number(monthNumber) - 1, 1).toLocaleDateString(undefined, {
+    month: "long",
+    year: "numeric"
+  });
 }
 
 function todayIso() {
